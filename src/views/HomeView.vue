@@ -115,6 +115,17 @@ const listFiles = computed(() => {
   return files.value;
 });
 
+/** 降分辨率比例联动的参考素材：选中 > 第一个勾选 > 列表第一个 */
+const referenceFile = computed(() => {
+  const list = files.value;
+  return (
+    list.find((f) => f.path === selectedInputPath.value) ??
+    list.find((f) => checkedPaths.value.has(f.path)) ??
+    list[0] ??
+    null
+  );
+});
+
 watch(workMode, () => {
   clearFile();
 });
@@ -177,6 +188,8 @@ function handleJoinCompleted(message: string) {
       :segment-video="segmentVideo"
       :new-ratio="newRatio"
       :ratio-error="ratioError"
+      :reference-path="referenceFile?.path || ''"
+      :reference-type="referenceFile?.file_type === 'image' ? 'image' : 'video'"
       @update:new-ratio="newRatio = $event"
       @add-ratio="addRatio"
       @remove-ratio="removeRatio"

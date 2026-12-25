@@ -328,6 +328,13 @@ async fn estimate_output_size(
     Ok((1920, 1080))
 }
 
+/// 视频编码（yuv420p / H.264 / HEVC / VideoToolbox）要求宽高为偶数，
+/// 否则 libx264 与 h264_videotoolbox 都会直接报 "width not divisible by 2"。
+/// 用户手填或按比例换算出的目标尺寸可能是奇数（如 1861×2160），这里统一向下取偶。
+fn even_video_dim(v: u32) -> u32 {
+    (v & !1u32).max(2)
+}
+
 pub async fn process_video_with_progress(
     app: &AppHandle,
     input_path: &str,
@@ -345,10 +352,17 @@ pub async fn process_video_with_progress(
     let mut has_scale_filter = false;
 
     if options.reduce_resolution && options.target_width > 0 && options.target_height > 0 {
-        video_filters.push(format!(
-            "scale={}:{}",
-            options.target_width, options.target_height
-        ));
+        let (w, h) = (
+            even_video_dim(options.target_width),
+            even_video_dim(options.target_height),
+        );
+        if w != options.target_width || h != options.target_height {
+            crate::logger::warn(format!(
+                "降分辨率目标尺寸 {}x{} 不是偶数，已自动调整为 {}x{}",
+                options.target_width, options.target_height, w, h
+            ));
+        }
+        video_filters.push(format!("scale={}:{}", w, h));
         has_scale_filter = true;
     }
 
@@ -357,10 +371,17 @@ pub async fn process_video_with_progress(
         && options.compress_width > 0
         && options.compress_height > 0
     {
-        video_filters.push(format!(
-            "scale={}:{}",
-            options.compress_width, options.compress_height
-        ));
+        let (w, h) = (
+            even_video_dim(options.compress_width),
+            even_video_dim(options.compress_height),
+        );
+        if w != options.compress_width || h != options.compress_height {
+            crate::logger::warn(format!(
+                "压缩缩放尺寸 {}x{} 不是偶数，已自动调整为 {}x{}",
+                options.compress_width, options.compress_height, w, h
+            ));
+        }
+        video_filters.push(format!("scale={}:{}", w, h));
         has_scale_filter = true;
     }
 
@@ -732,14 +753,20 @@ async fn estimate_video_canvas(
     options: &ProcessOptions,
 ) -> (u32, u32) {
     if options.reduce_resolution && options.target_width > 0 && options.target_height > 0 {
-        return (options.target_width, options.target_height);
+        return (
+            even_video_dim(options.target_width),
+            even_video_dim(options.target_height),
+        );
     }
     if options.compress
         && options.compress_resize
         && options.compress_width > 0
         && options.compress_height > 0
     {
-        return (options.compress_width, options.compress_height);
+        return (
+            even_video_dim(options.compress_width),
+            even_video_dim(options.compress_height),
+        );
     }
     if let Ok((w, h)) = probe_video_size(app, input_path).await {
         if options.rotate {

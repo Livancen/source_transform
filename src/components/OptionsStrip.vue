@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import type {
   ProcessOptions,
   RatioOutputOptions,
@@ -20,6 +21,9 @@ const props = defineProps<{
   ratioError: string;
   ratioOutput: RatioOutputOptions;
   segmentVideo: RatioVideoOutput;
+  /** 比例联动用的参考素材（优先当前选中，其次第一个勾选，再其次列表第一个） */
+  referencePath?: string;
+  referenceType?: "image" | "video";
 }>();
 
 const emit = defineEmits<{
@@ -45,6 +49,118 @@ watch(
       watermarkVisible.value = false;
     }
   },
+);
+
+// ── 降分辨率：按原片比例联动 ───────────────────────────────────────────
+const LOCK_ASPECT_KEY = "reduce-resolution-lock-aspect";
+
+function loadLockAspect(): boolean {
+  try {
+    const saved = localStorage.getItem(LOCK_ASPECT_KEY);
+    if (saved != null) return saved === "1";
+  } catch {
+    /* ignore */
+  }
+  return true;
+}
+
+const lockAspect = ref(loadLockAspect());
+const sourceSize = ref<{ width: number; height: number } | null>(null);
+
+watch(lockAspect, (val) => {
+  try {
+    localStorage.setItem(LOCK_ASPECT_KEY, val ? "1" : "0");
+  } catch {
+    /* ignore */
+  }
+  // 重新打开锁定时，以当前宽度为准把高度拉回原片比例
+  if (val && props.options.target_width > 0) {
+    syncCounterpart("width", props.options.target_width);
+  }
+});
+
+/** 探测参考素材尺寸；失败就静默退回手动填写 */
+watch(
+  () => [props.referencePath, props.referenceType] as const,
+  async ([path, kind]) => {
+    sourceSize.value = null;
+    if (!path) return;
+    try {
+      const dimensions =
+        kind === "image"
+          ? await invoke<[number, number]>("get_image_dimensions", {
+              imagePath: path,
+            })
+          : await invoke<[number, number]>("get_video_dimensions", {
+              videoPath: path,
+            });
+      const [w, h] = dimensions;
+      // 期间参考文件可能已切换，丢弃过期结果
+      if (props.referencePath !== path) return;
+      if (w > 0 && h > 0) sourceSize.value = { width: w, height: h };
+    } catch {
+      /* 探测失败：保持手动填写 */
+    }
+  },
+  { immediate: true },
+);
+
+/** 编码器要求偶数宽高，联动出来的尺寸统一向下取偶 */
+function evenDim(n: number): number {
+  return Math.max(2, Math.floor(n / 2) * 2);
+}
+
+function parseInputValue(e: Event): number | null {
+  const raw = (e.target as HTMLInputElement).value;
+  const v = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(v) || v <= 0) return null;
+  return v;
+}
+
+/** 按原片比例推算另一条边；参考尺寸未知或未锁定时不动 */
+function syncCounterpart(edited: "width" | "height", value: number) {
+  if (!lockAspect.value || !sourceSize.value) return;
+  const { width: sw, height: sh } = sourceSize.value;
+  if (edited === "width") {
+    props.options.target_height = evenDim(Math.round((value * sh) / sw));
+  } else {
+    props.options.target_width = evenDim(Math.round((value * sw) / sh));
+  }
+}
+
+function onTargetInput(edited: "width" | "height", e: Event) {
+  const v = parseInputValue(e);
+  // 输入中途不清空模型，避免正在敲的数字被回写打断
+  if (v === null) return;
+  if (edited === "width") props.options.target_width = Math.round(v);
+  else props.options.target_height = Math.round(v);
+  syncCounterpart(edited, v);
+}
+
+/** 失焦后再把本框取偶（输入过程中不改写正在敲的值） */
+function onTargetBlur(edited: "width" | "height", e: Event) {
+  const input = e.target as HTMLInputElement;
+  const v = parseInputValue(e);
+  if (v === null) {
+    // 空值/非法值：恢复成模型里的值
+    input.value = String(
+      edited === "width"
+        ? props.options.target_width
+        : props.options.target_height,
+    );
+    return;
+  }
+  const even = evenDim(Math.round(v));
+  if (edited === "width") props.options.target_width = even;
+  else props.options.target_height = even;
+  input.value = String(even);
+  syncCounterpart(edited, even);
+}
+
+const sourceSizeHint = computed(() =>
+  sourceSize.value
+    ? `原片 ${sourceSize.value.width}×${sourceSize.value.height}`
+    : "",
 );
 
 function openWatermark() {
@@ -190,23 +306,50 @@ function applyWatermarkDraft(draft: WatermarkDraft) {
           >
           <span
             v-show="options.reduce_resolution"
-            class="inline-flex items-center gap-6px pl-6px ml-2px border-l border-border"
+            class="inline-flex flex-wrap items-center gap-6px pl-6px ml-2px border-l border-border"
           >
             <input
               class="field w-64px! h-24px! px-6px! text-11px!"
               type="number"
-              v-model.number="options.target_width"
-              min="1"
-              title="宽"
+              :value="options.target_width"
+              min="2"
+              step="2"
+              title="宽（需为偶数）"
+              @input="onTargetInput('width', $event)"
+              @blur="onTargetBlur('width', $event)"
             />
             <span class="text-10px color-t3">×</span>
             <input
               class="field w-64px! h-24px! px-6px! text-11px!"
               type="number"
-              v-model.number="options.target_height"
-              min="1"
-              title="高"
+              :value="options.target_height"
+              min="2"
+              step="2"
+              title="高（需为偶数）"
+              @input="onTargetInput('height', $event)"
+              @blur="onTargetBlur('height', $event)"
             />
+            <label
+              class="inline-flex items-center gap-4px text-11px color-t2 cursor-pointer whitespace-nowrap"
+              :title="
+                sourceSizeHint
+                  ? `按${sourceSizeHint}等比联动另一条边`
+                  : '未选中素材时无法联动，可手动填写'
+              "
+            >
+              <input
+                type="checkbox"
+                v-model="lockAspect"
+                class="accent-secondary"
+              />
+              锁定比例
+            </label>
+            <span
+              v-if="sourceSizeHint"
+              class="text-10px color-t3 whitespace-nowrap"
+            >
+              {{ sourceSizeHint }}
+            </span>
           </span>
         </div>
 

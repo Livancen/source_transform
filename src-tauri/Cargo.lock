@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "source_transform"
-version = "8.6.10"
+version = "8.6.11"
 dependencies = [
  "base64 0.22.1",
  "chrono",
