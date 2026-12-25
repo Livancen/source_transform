@@ -32,9 +32,42 @@ pub async fn process_image(
         }
     }
 
-    if options.reduce_resolution && options.target_width > 0 && options.target_height > 0 {
-        args.push("-resize".to_string());
-        args.push(format!("{}x{}!", options.target_width, options.target_height));
+    if options.reduce_resolution {
+        let src = if needs_source_probe(options) {
+            match probe_image_size(app, input_path).await {
+                Ok(size) => Some(size),
+                Err(e) => {
+                    crate::logger::warn(format!(
+                        "降分辨率自适应需读取原片尺寸失败: {} ({})",
+                        input_path, e
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (src_w, src_h) = src.unwrap_or((0, 0));
+        if let Some((w, h)) = resolve_target_size(
+            &options.resolution_fit_mode,
+            options.target_width,
+            options.target_height,
+            src_w,
+            src_h,
+        ) {
+            args.push("-resize".to_string());
+            args.push(format!("{}x{}!", w, h));
+        } else if needs_source_probe(options) {
+            crate::logger::warn(format!(
+                "降分辨率自适应未生效（模式={} 目标={}x{} 源={}x{}）: {}",
+                options.resolution_fit_mode,
+                options.target_width,
+                options.target_height,
+                src_w,
+                src_h,
+                input_path
+            ));
+        }
     }
 
     if options.compress
@@ -302,8 +335,24 @@ async fn estimate_output_size(
     args: &[String],
     options: &ProcessOptions,
 ) -> Result<(u32, u32), String> {
-    if options.reduce_resolution && options.target_width > 0 && options.target_height > 0 {
-        return Ok((options.target_width, options.target_height));
+    let input = args.first().map(|s| s.as_str()).unwrap_or("");
+    let probed = if !input.is_empty() && Path::new(input).is_file() {
+        probe_image_size(app, input).await.ok()
+    } else {
+        None
+    };
+
+    if options.reduce_resolution {
+        let (src_w, src_h) = probed.unwrap_or((0, 0));
+        if let Some(size) = resolve_target_size(
+            &options.resolution_fit_mode,
+            options.target_width,
+            options.target_height,
+            src_w,
+            src_h,
+        ) {
+            return Ok(size);
+        }
     }
     if options.compress
         && options.compress_resize
@@ -312,18 +361,15 @@ async fn estimate_output_size(
     {
         return Ok((options.compress_width, options.compress_height));
     }
-    let input = args.first().map(|s| s.as_str()).unwrap_or("");
-    if !input.is_empty() && Path::new(input).is_file() {
-        if let Ok(size) = probe_image_size(app, input).await {
-            // 旋转 90/270 时宽高对调（粗略）
-            if options.rotate {
-                match options.rotation_degrees {
-                    90 | -270 | 270 | -90 => return Ok((size.1, size.0)),
-                    _ => {}
-                }
+    if let Some(size) = probed {
+        // 旋转 90/270 时宽高对调（粗略）
+        if options.rotate {
+            match options.rotation_degrees {
+                90 | -270 | 270 | -90 => return Ok((size.1, size.0)),
+                _ => {}
             }
-            return Ok(size);
         }
+        return Ok(size);
     }
     Ok((1920, 1080))
 }
@@ -333,6 +379,58 @@ async fn estimate_output_size(
 /// 用户手填或按比例换算出的目标尺寸可能是奇数（如 1861×2160），这里统一向下取偶。
 fn even_video_dim(v: u32) -> u32 {
     (v & !1u32).max(2)
+}
+
+/// 四舍五入后再向下取偶（保证 ≥2 的偶数）。
+fn round_even_dim(v: f64) -> u32 {
+    even_video_dim(v.round().max(2.0) as u32)
+}
+
+/// 按降分辨率适配模式，结合原片尺寸算出最终输出宽高。
+/// - fixed：两端写死（仍取偶）
+/// - width：固定宽，高按原片比例
+/// - height：固定高，宽按原片比例
+fn resolve_target_size(
+    fit_mode: &str,
+    target_w: u32,
+    target_h: u32,
+    src_w: u32,
+    src_h: u32,
+) -> Option<(u32, u32)> {
+    let mode = fit_mode.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "width" => {
+            if target_w == 0 || src_w == 0 || src_h == 0 {
+                return None;
+            }
+            let w = even_video_dim(target_w);
+            let h = round_even_dim((w as f64) * (src_h as f64) / (src_w as f64));
+            Some((w, h))
+        }
+        "height" => {
+            if target_h == 0 || src_w == 0 || src_h == 0 {
+                return None;
+            }
+            let h = even_video_dim(target_h);
+            let w = round_even_dim((h as f64) * (src_w as f64) / (src_h as f64));
+            Some((w, h))
+        }
+        _ => {
+            // fixed 或未知：两端都写死
+            if target_w == 0 || target_h == 0 {
+                return None;
+            }
+            Some((even_video_dim(target_w), even_video_dim(target_h)))
+        }
+    }
+}
+
+fn needs_source_probe(options: &ProcessOptions) -> bool {
+    if !options.reduce_resolution {
+        return false;
+    }
+    let mode = options.resolution_fit_mode.trim().to_ascii_lowercase();
+    mode == "width" || mode == "height"
 }
 
 pub async fn process_video_with_progress(
@@ -351,19 +449,54 @@ pub async fn process_video_with_progress(
     let mut video_filters: Vec<String> = Vec::new();
     let mut has_scale_filter = false;
 
-    if options.reduce_resolution && options.target_width > 0 && options.target_height > 0 {
-        let (w, h) = (
-            even_video_dim(options.target_width),
-            even_video_dim(options.target_height),
-        );
-        if w != options.target_width || h != options.target_height {
+    if options.reduce_resolution {
+        let src = if needs_source_probe(options) {
+            match probe_video_size(app, input_path).await {
+                Ok(size) => Some(size),
+                Err(e) => {
+                    crate::logger::warn(format!(
+                        "降分辨率自适应需读取原片尺寸失败: {} ({})",
+                        input_path, e
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (src_w, src_h) = src.unwrap_or((0, 0));
+        if let Some((w, h)) = resolve_target_size(
+            &options.resolution_fit_mode,
+            options.target_width,
+            options.target_height,
+            src_w,
+            src_h,
+        ) {
+            if w != options.target_width || h != options.target_height {
+                crate::logger::info(format!(
+                    "降分辨率 [{}] {}x{} → {}x{} (源 {}x{})",
+                    options.resolution_fit_mode,
+                    options.target_width,
+                    options.target_height,
+                    w,
+                    h,
+                    src_w,
+                    src_h
+                ));
+            }
+            video_filters.push(format!("scale={}:{}", w, h));
+            has_scale_filter = true;
+        } else if needs_source_probe(options) {
             crate::logger::warn(format!(
-                "降分辨率目标尺寸 {}x{} 不是偶数，已自动调整为 {}x{}",
-                options.target_width, options.target_height, w, h
+                "降分辨率自适应未生效（模式={} 目标={}x{} 源={}x{}）: {}",
+                options.resolution_fit_mode,
+                options.target_width,
+                options.target_height,
+                src_w,
+                src_h,
+                input_path
             ));
         }
-        video_filters.push(format!("scale={}:{}", w, h));
-        has_scale_filter = true;
     }
 
     if options.compress
@@ -752,11 +885,18 @@ async fn estimate_video_canvas(
     input_path: &str,
     options: &ProcessOptions,
 ) -> (u32, u32) {
-    if options.reduce_resolution && options.target_width > 0 && options.target_height > 0 {
-        return (
-            even_video_dim(options.target_width),
-            even_video_dim(options.target_height),
-        );
+    let probed = probe_video_size(app, input_path).await.ok();
+    if options.reduce_resolution {
+        let (src_w, src_h) = probed.unwrap_or((0, 0));
+        if let Some(size) = resolve_target_size(
+            &options.resolution_fit_mode,
+            options.target_width,
+            options.target_height,
+            src_w,
+            src_h,
+        ) {
+            return size;
+        }
     }
     if options.compress
         && options.compress_resize
@@ -768,7 +908,7 @@ async fn estimate_video_canvas(
             even_video_dim(options.compress_height),
         );
     }
-    if let Ok((w, h)) = probe_video_size(app, input_path).await {
+    if let Some((w, h)) = probed {
         if options.rotate {
             match options.rotation_degrees {
                 90 | -270 | 270 | -90 => return (h, w),

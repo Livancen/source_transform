@@ -5,6 +5,7 @@ import type {
   ProcessOptions,
   RatioOutputOptions,
   RatioVideoOutput,
+  ResolutionFitMode,
   VideoStreamInfo,
   WorkMode,
 } from "../types";
@@ -52,7 +53,7 @@ watch(
   },
 );
 
-// ── 降分辨率：按原片比例联动 ───────────────────────────────────────────
+// ── 降分辨率：固定宽高 / 固定宽·高自适应 / 固定高·宽自适应 ─────────────
 const LOCK_ASPECT_KEY = "reduce-resolution-lock-aspect";
 
 function loadLockAspect(): boolean {
@@ -70,14 +71,24 @@ const sourceSize = ref<{ width: number; height: number } | null>(null);
 /** 原片视频流信息（码率 / profile / level / 帧率等），仅视频参考素材有值 */
 const sourceInfo = ref<VideoStreamInfo | null>(null);
 
+const fitMode = computed({
+  get(): ResolutionFitMode {
+    const m = props.options.resolution_fit_mode;
+    return m === "fixed" || m === "width" || m === "height" ? m : "height";
+  },
+  set(val: ResolutionFitMode) {
+    props.options.resolution_fit_mode = val;
+  },
+});
+
 watch(lockAspect, (val) => {
   try {
     localStorage.setItem(LOCK_ASPECT_KEY, val ? "1" : "0");
   } catch {
     /* ignore */
   }
-  // 重新打开锁定时，以当前宽度为准把高度拉回原片比例
-  if (val && props.options.target_width > 0) {
+  // 仅「固定宽高」模式：重新打开锁定时，以当前宽度为准把高度拉回原片比例
+  if (val && fitMode.value === "fixed" && props.options.target_width > 0) {
     syncCounterpart("width", props.options.target_width);
   }
 });
@@ -114,9 +125,9 @@ watch(
   { immediate: true },
 );
 
-/** 编码器要求偶数宽高，联动出来的尺寸统一向下取偶 */
+/** 编码器要求偶数宽高：四舍五入后再向下取偶 */
 function evenDim(n: number): number {
-  return Math.max(2, Math.floor(n / 2) * 2);
+  return Math.max(2, Math.floor(Math.round(n) / 2) * 2);
 }
 
 function parseInputValue(e: Event): number | null {
@@ -126,14 +137,15 @@ function parseInputValue(e: Event): number | null {
   return v;
 }
 
-/** 按原片比例推算另一条边；参考尺寸未知或未锁定时不动 */
+/** 按原片比例推算另一条边（仅固定宽高 + 锁定比例时） */
 function syncCounterpart(edited: "width" | "height", value: number) {
-  if (!lockAspect.value || !sourceSize.value) return;
+  if (fitMode.value !== "fixed" || !lockAspect.value || !sourceSize.value)
+    return;
   const { width: sw, height: sh } = sourceSize.value;
   if (edited === "width") {
-    props.options.target_height = evenDim(Math.round((value * sh) / sw));
+    props.options.target_height = evenDim((value * sh) / sw);
   } else {
-    props.options.target_width = evenDim(Math.round((value * sw) / sh));
+    props.options.target_width = evenDim((value * sw) / sh);
   }
 }
 
@@ -159,18 +171,50 @@ function onTargetBlur(edited: "width" | "height", e: Event) {
     );
     return;
   }
-  const even = evenDim(Math.round(v));
+  const even = evenDim(v);
   if (edited === "width") props.options.target_width = even;
   else props.options.target_height = even;
   input.value = String(even);
   syncCounterpart(edited, even);
 }
 
+/** 参考素材下，自适应边的预览尺寸（批量时每个文件各自计算） */
+const adaptivePreview = computed(() => {
+  if (!sourceSize.value) return null;
+  const { width: sw, height: sh } = sourceSize.value;
+  if (sw <= 0 || sh <= 0) return null;
+  if (fitMode.value === "width" && props.options.target_width > 0) {
+    const w = evenDim(props.options.target_width);
+    const h = evenDim((w * sh) / sw);
+    return { width: w, height: h };
+  }
+  if (fitMode.value === "height" && props.options.target_height > 0) {
+    const h = evenDim(props.options.target_height);
+    const w = evenDim((h * sw) / sh);
+    return { width: w, height: h };
+  }
+  return null;
+});
+
 const sourceSizeHint = computed(() =>
   sourceSize.value
     ? `原片 ${sourceSize.value.width}×${sourceSize.value.height}`
     : "",
 );
+
+const fitModeHint = computed(() => {
+  if (fitMode.value === "width") {
+    return adaptivePreview.value
+      ? `参考预览 ${adaptivePreview.value.width}×${adaptivePreview.value.height} · 批量按各文件比例算高`
+      : "批量按各文件比例算高（偶数）";
+  }
+  if (fitMode.value === "height") {
+    return adaptivePreview.value
+      ? `参考预览 ${adaptivePreview.value.width}×${adaptivePreview.value.height} · 批量按各文件比例算宽`
+      : "批量按各文件比例算宽（偶数）";
+  }
+  return sourceSizeHint.value;
+});
 
 function formatBitrate(bps: number): string {
   if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
@@ -344,47 +388,87 @@ function applyWatermarkDraft(draft: WatermarkDraft) {
             v-show="options.reduce_resolution"
             class="inline-flex flex-wrap items-center gap-6px pl-6px ml-2px border-l border-border"
           >
-            <input
-              class="field w-64px! h-24px! px-6px! text-11px!"
-              type="number"
-              :value="options.target_width"
-              min="2"
-              step="2"
-              title="宽（需为偶数）"
-              @input="onTargetInput('width', $event)"
-              @blur="onTargetBlur('width', $event)"
-            />
-            <span class="text-10px color-t3">×</span>
-            <input
-              class="field w-64px! h-24px! px-6px! text-11px!"
-              type="number"
-              :value="options.target_height"
-              min="2"
-              step="2"
-              title="高（需为偶数）"
-              @input="onTargetInput('height', $event)"
-              @blur="onTargetBlur('height', $event)"
-            />
-            <label
-              class="inline-flex items-center gap-4px text-11px color-t2 cursor-pointer whitespace-nowrap"
-              :title="
-                sourceSizeHint
-                  ? `按${sourceSizeHint}等比联动另一条边`
-                  : '未选中素材时无法联动，可手动填写'
-              "
+            <select
+              class="field w-auto! min-w-88px h-24px! px-6px! text-11px!"
+              v-model="fitMode"
+              title="固定宽高 / 固定一边、另一边按各文件比例自适应"
             >
+              <option value="height">固定高</option>
+              <option value="width">固定宽</option>
+              <option value="fixed">固定宽高</option>
+            </select>
+            <template v-if="fitMode === 'height'">
+              <span class="text-10px color-t3">高</span>
               <input
-                type="checkbox"
-                v-model="lockAspect"
-                class="accent-secondary"
+                class="field w-64px! h-24px! px-6px! text-11px!"
+                type="number"
+                :value="options.target_height"
+                min="2"
+                step="2"
+                title="固定高度（偶数）；宽度按各文件原片比例计算"
+                @input="onTargetInput('height', $event)"
+                @blur="onTargetBlur('height', $event)"
               />
-              锁定比例
-            </label>
+              <span class="text-10px color-t3">宽自适应</span>
+            </template>
+            <template v-else-if="fitMode === 'width'">
+              <span class="text-10px color-t3">宽</span>
+              <input
+                class="field w-64px! h-24px! px-6px! text-11px!"
+                type="number"
+                :value="options.target_width"
+                min="2"
+                step="2"
+                title="固定宽度（偶数）；高度按各文件原片比例计算"
+                @input="onTargetInput('width', $event)"
+                @blur="onTargetBlur('width', $event)"
+              />
+              <span class="text-10px color-t3">高自适应</span>
+            </template>
+            <template v-else>
+              <input
+                class="field w-64px! h-24px! px-6px! text-11px!"
+                type="number"
+                :value="options.target_width"
+                min="2"
+                step="2"
+                title="宽（需为偶数）"
+                @input="onTargetInput('width', $event)"
+                @blur="onTargetBlur('width', $event)"
+              />
+              <span class="text-10px color-t3">×</span>
+              <input
+                class="field w-64px! h-24px! px-6px! text-11px!"
+                type="number"
+                :value="options.target_height"
+                min="2"
+                step="2"
+                title="高（需为偶数）"
+                @input="onTargetInput('height', $event)"
+                @blur="onTargetBlur('height', $event)"
+              />
+              <label
+                class="inline-flex items-center gap-4px text-11px color-t2 cursor-pointer whitespace-nowrap"
+                :title="
+                  sourceSizeHint
+                    ? `按${sourceSizeHint}等比联动另一条边`
+                    : '未选中素材时无法联动，可手动填写'
+                "
+              >
+                <input
+                  type="checkbox"
+                  v-model="lockAspect"
+                  class="accent-secondary"
+                />
+                锁定比例
+              </label>
+            </template>
             <span
-              v-if="sourceSizeHint"
+              v-if="fitModeHint"
               class="text-10px color-t3 whitespace-nowrap"
+              :title="sourceSizeHint || undefined"
             >
-              {{ sourceSizeHint }}
+              {{ fitModeHint }}
             </span>
           </span>
         </div>

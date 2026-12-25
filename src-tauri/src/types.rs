@@ -12,6 +12,10 @@ pub struct ProcessOptions {
     pub compress_width: u32,   // 压缩时的目标宽度
     pub compress_height: u32,  // 压缩时的目标高度
     pub reduce_resolution: bool,
+    /// "fixed" | "width" | "height"
+    /// fixed=两端写死；width=固定宽、高按原片比例；height=固定高、宽按原片比例
+    #[serde(default = "default_resolution_fit_mode")]
+    pub resolution_fit_mode: String,
     pub target_width: u32,
     pub target_height: u32,
     pub reduce_bitrate: bool,
@@ -69,6 +73,11 @@ pub struct ProcessOptions {
     pub watermark_tile_gap_x: u32,
     #[serde(default = "default_tile_gap")]
     pub watermark_tile_gap_y: u32,
+}
+
+fn default_resolution_fit_mode() -> String {
+    // 旧前端未传该字段时按固定宽高，避免行为突变
+    "fixed".to_string()
 }
 
 fn default_watermark_type() -> String {

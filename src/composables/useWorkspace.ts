@@ -152,6 +152,10 @@ function clampTargetFormat(opts: ProcessOptions, mode: WorkMode): void {
       opts.target_format = "mp4";
     }
   }
+  const fit = opts.resolution_fit_mode;
+  if (fit !== "fixed" && fit !== "width" && fit !== "height") {
+    opts.resolution_fit_mode = "height";
+  }
 }
 
 function loadProcessOptions(mode: WorkMode): ProcessOptions {
@@ -164,6 +168,10 @@ function loadProcessOptions(mode: WorkMode): ProcessOptions {
       const parsed = JSON.parse(saved) as Partial<ProcessOptions>;
       if (parsed && typeof parsed === "object") {
         Object.assign(opts, parsed);
+        // 旧缓存没有该字段时保持「固定宽高」，避免突然变成按高自适应
+        if (!("resolution_fit_mode" in parsed)) {
+          opts.resolution_fit_mode = "fixed";
+        }
       }
     }
   } catch {

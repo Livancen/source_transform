@@ -54,6 +54,9 @@ export type WatermarkPosition =
   | "bc"
   | "br";
 
+/** 降分辨率适配：固定宽高 / 固定宽·高自适应 / 固定高·宽自适应 */
+export type ResolutionFitMode = "fixed" | "width" | "height";
+
 export interface ProcessOptions {
   compress: boolean;
   compress_quality: number;
@@ -61,6 +64,8 @@ export interface ProcessOptions {
   compress_width: number;
   compress_height: number;
   reduce_resolution: boolean;
+  /** fixed=两端写死；width=固定宽、高按原片比例；height=固定高、宽按原片比例 */
+  resolution_fit_mode: ResolutionFitMode;
   target_width: number;
   target_height: number;
   reduce_bitrate: boolean;
@@ -211,8 +216,9 @@ export function defaultProcessOptions(): ProcessOptions {
     compress_width: 1280,
     compress_height: 720,
     reduce_resolution: false,
-    target_width: 1920,
-    target_height: 1080,
+    resolution_fit_mode: "height",
+    target_width: 3840,
+    target_height: 2160,
     reduce_bitrate: false,
     target_bitrate: "2M",
     reduce_level: false,
