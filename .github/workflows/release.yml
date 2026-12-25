@@ -18,14 +18,14 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             args: ""
-          # macOS 14 已退役（2026-11）；arm64 用 macos-15，Intel 用原生 x86_64 runner macos-15-intel
-          # （brew 原生安装对应架构 magick，无需 Rosetta）
+          # macOS 只构建 arm64（Apple Silicon）：macos-15-intel 的 x86_64 打包耗时过长，已移除。
+          # Intel Mac 用户将不再收到自动更新；如需恢复，把下面这段加回 matrix：
+          #   - platform: macos-15-intel
+          #     target: x86_64-apple-darwin
+          #     args: "--target x86_64-apple-darwin"
           - platform: macos-15
             target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
-          - platform: macos-15-intel
-            target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
 
     runs-on: ${{ matrix.platform }}
 
@@ -53,7 +53,7 @@ jobs:
         run: npm ci
 
       - name: Install macOS build tools
-        # 每个 job 的 runner 与目标架构一致（arm64 / macos-15-intel），brew 直接装对应架构
+        # runner 与目标架构一致（arm64），brew 直接装对应架构
         if: startsWith(matrix.platform, 'macos')
         run: |
           brew update
