@@ -111,6 +111,7 @@ pub fn run() {
             commands::detect_hw_encoders,
             commands::scan_input_files,
             commands::get_video_dimensions,
+            commands::get_video_stream_info,
             commands::get_image_dimensions,
             commands::extract_video_frame,
             commands::load_image_preview,

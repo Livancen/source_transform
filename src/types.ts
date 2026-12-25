@@ -15,6 +15,22 @@ export function formatFileSizeMb(bytes: number): string {
   return `${Math.round(mb)} MB`;
 }
 
+/** 原片视频流信息（get_video_stream_info） */
+export interface VideoStreamInfo {
+  width: number;
+  height: number;
+  /** 编码名，如 h264 / hevc */
+  codec: string;
+  /** profile，如 High / Main */
+  profile: string;
+  /** level，如 4.0 / 5.1 */
+  level: string;
+  /** 视频流码率（bps），取不到为 null */
+  bitrate: number | null;
+  /** 帧率，取不到为 null */
+  framerate: number | null;
+}
+
 export interface ProcessProgress {
   current: number;
   total: number;

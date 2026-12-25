@@ -5,6 +5,7 @@ import type {
   ProcessOptions,
   RatioOutputOptions,
   RatioVideoOutput,
+  VideoStreamInfo,
   WorkMode,
 } from "../types";
 import { watermarkSummary } from "../types";
@@ -66,6 +67,8 @@ function loadLockAspect(): boolean {
 
 const lockAspect = ref(loadLockAspect());
 const sourceSize = ref<{ width: number; height: number } | null>(null);
+/** 原片视频流信息（码率 / profile / level / 帧率等），仅视频参考素材有值 */
+const sourceInfo = ref<VideoStreamInfo | null>(null);
 
 watch(lockAspect, (val) => {
   try {
@@ -84,20 +87,26 @@ watch(
   () => [props.referencePath, props.referenceType] as const,
   async ([path, kind]) => {
     sourceSize.value = null;
+    sourceInfo.value = null;
     if (!path) return;
     try {
-      const dimensions =
-        kind === "image"
-          ? await invoke<[number, number]>("get_image_dimensions", {
-              imagePath: path,
-            })
-          : await invoke<[number, number]>("get_video_dimensions", {
-              videoPath: path,
-            });
-      const [w, h] = dimensions;
-      // 期间参考文件可能已切换，丢弃过期结果
-      if (props.referencePath !== path) return;
-      if (w > 0 && h > 0) sourceSize.value = { width: w, height: h };
+      if (kind === "image") {
+        const [w, h] = await invoke<[number, number]>("get_image_dimensions", {
+          imagePath: path,
+        });
+        // 期间参考文件可能已切换，丢弃过期结果
+        if (props.referencePath !== path) return;
+        if (w > 0 && h > 0) sourceSize.value = { width: w, height: h };
+      } else {
+        const info = await invoke<VideoStreamInfo>("get_video_stream_info", {
+          videoPath: path,
+        });
+        if (props.referencePath !== path) return;
+        if (info.width > 0 && info.height > 0) {
+          sourceSize.value = { width: info.width, height: info.height };
+        }
+        sourceInfo.value = info;
+      }
     } catch {
       /* 探测失败：保持手动填写 */
     }
@@ -162,6 +171,33 @@ const sourceSizeHint = computed(() =>
     ? `原片 ${sourceSize.value.width}×${sourceSize.value.height}`
     : "",
 );
+
+function formatBitrate(bps: number): string {
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  return `${Math.max(1, Math.round(bps / 1000))} kbps`;
+}
+
+/** 原片码率，如「原片 10.3 Mbps」 */
+const sourceBitrateHint = computed(() => {
+  const bitrate = sourceInfo.value?.bitrate;
+  return bitrate && bitrate > 0 ? `原片 ${formatBitrate(bitrate)}` : "";
+});
+
+/** 原片 Profile/Level，如「原片 High@4.0」 */
+const sourceProfileLevelHint = computed(() => {
+  const info = sourceInfo.value;
+  if (!info) return "";
+  const parts = [info.profile?.trim(), info.level?.trim()].filter(Boolean);
+  return parts.length ? `原片 ${parts.join("@")}` : "";
+});
+
+/** 原片帧率，如「原片 30 fps」 / 「原片 29.97 fps」 */
+const sourceFramerateHint = computed(() => {
+  const fps = sourceInfo.value?.framerate;
+  if (!fps || fps <= 0) return "";
+  const rounded = Math.round(fps * 100) / 100;
+  return `原片 ${rounded} fps`;
+});
 
 function openWatermark() {
   if (!showBatchOpts()) return;
@@ -459,6 +495,12 @@ function applyWatermarkDraft(draft: WatermarkDraft) {
                 <option value="15M">15 Mbps</option>
                 <option value="20M">20 Mbps</option>
               </select>
+              <span
+                v-if="sourceBitrateHint"
+                class="text-10px color-t3 whitespace-nowrap"
+              >
+                {{ sourceBitrateHint }}
+              </span>
             </span>
           </div>
 
@@ -500,6 +542,12 @@ function applyWatermarkDraft(draft: WatermarkDraft) {
                 <option value="5.1">5.1</option>
                 <option value="5.2">5.2</option>
               </select>
+              <span
+                v-if="sourceProfileLevelHint"
+                class="text-10px color-t3 whitespace-nowrap"
+              >
+                {{ sourceProfileLevelHint }}
+              </span>
             </span>
           </div>
 
@@ -585,6 +633,12 @@ function applyWatermarkDraft(draft: WatermarkDraft) {
                 step="1"
               />
               <span class="text-10px color-t3">fps</span>
+              <span
+                v-if="sourceFramerateHint"
+                class="text-10px color-t3 whitespace-nowrap"
+              >
+                {{ sourceFramerateHint }}
+              </span>
             </span>
           </div>
         </template>

@@ -451,6 +451,164 @@ pub async fn get_video_dimensions(app: AppHandle, video_path: String) -> Result<
     }
 }
 
+/// 原片视频流信息，供前端在「降码率 / Profile-Level / 帧率」旁展示原片对应值
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VideoStreamInfo {
+    pub width: u32,
+    pub height: u32,
+    /// 编码名，如 h264 / hevc
+    pub codec: String,
+    /// profile，如 High / Main / Constrained Baseline
+    pub profile: String,
+    /// level，如 4.0 / 5.1
+    pub level: String,
+    /// 视频流码率（bps），取不到为 None
+    pub bitrate: Option<u64>,
+    /// 帧率，取不到为 None
+    pub framerate: Option<f64>,
+}
+
+/// ffprobe 的 level 是整数：H.264 为 40 → 4.0，HEVC 为 120 → 4.0 / 153 → 5.1
+fn format_stream_level(codec: &str, level: i64) -> String {
+    if level <= 0 {
+        return String::new();
+    }
+    if codec == "hevc" || codec == "h265" {
+        let major = level / 30;
+        let sub = match level % 30 {
+            0 => 0,
+            3 => 1,
+            6 => 2,
+            _ => 0,
+        };
+        return format!("{major}.{sub}");
+    }
+    format!("{}.{}", level / 10, level % 10)
+}
+
+/// 解析 ffprobe 的 "30000/1001" 形式帧率
+fn parse_frame_rate(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "0/0" {
+        return None;
+    }
+    let value = match raw.split_once('/') {
+        Some((num, den)) => {
+            let num: f64 = num.trim().parse().ok()?;
+            let den: f64 = den.trim().parse().ok()?;
+            if den == 0.0 {
+                return None;
+            }
+            num / den
+        }
+        None => raw.parse().ok()?,
+    };
+    if value.is_finite() && value > 0.0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+pub async fn get_video_stream_info(
+    app: AppHandle,
+    video_path: String,
+) -> Result<VideoStreamInfo, String> {
+    let output = app
+        .shell()
+        .sidecar("ffprobe")
+        .map_err(|e| format!("无法找到FFprobe: {}", e))?
+        .args(&[
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,codec_name,profile,level,bit_rate,r_frame_rate,avg_frame_rate:format=bit_rate",
+            "-of",
+            "json",
+            &video_path,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("无法执行FFprobe: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("FFprobe执行失败: {}", stderr));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).map_err(|_| "无法解析FFprobe输出".to_string())?;
+
+    let stream = json
+        .get("streams")
+        .and_then(|s| s.get(0))
+        .ok_or_else(|| "未找到视频流".to_string())?;
+
+    let width = stream
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "无法解析视频宽度".to_string())? as u32;
+    let height = stream
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "无法解析视频高度".to_string())? as u32;
+
+    let codec = stream
+        .get("codec_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let profile = stream
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let level = stream
+        .get("level")
+        .and_then(|v| v.as_i64())
+        .map(|l| format_stream_level(&codec, l))
+        .unwrap_or_default();
+
+    // 码率优先取视频流，缺失时退回容器总码率
+    let bitrate = stream
+        .get("bit_rate")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|b| *b > 0)
+        .or_else(|| {
+            json.get("format")
+                .and_then(|f| f.get("bit_rate"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|b| *b > 0)
+        });
+
+    let framerate = stream
+        .get("avg_frame_rate")
+        .and_then(|v| v.as_str())
+        .and_then(parse_frame_rate)
+        .or_else(|| {
+            stream
+                .get("r_frame_rate")
+                .and_then(|v| v.as_str())
+                .and_then(parse_frame_rate)
+        });
+
+    Ok(VideoStreamInfo {
+        width,
+        height,
+        codec,
+        profile,
+        level,
+        bitrate,
+        framerate,
+    })
+}
+
 #[tauri::command]
 pub async fn get_image_dimensions(app: AppHandle, image_path: String) -> Result<(u32, u32), String> {
     let output = app
